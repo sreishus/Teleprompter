@@ -361,6 +361,7 @@
   var stream=null, facing='user', mirror=true;
   var playing=false, pos=0, speed=55, raf=null, lastTs=null;
   var recorder=null, chunks=[], recStart=0, recTimer=null, lastBlobUrl=null;
+  var recCanvas=null, recCtx=null, recStream=null, drawRAF=null, wakeLock=null;
 
   var DEFAULT_SCRIPT =
     "Hi — thanks for taking the time.\n\n"+
@@ -396,7 +397,7 @@
     }
     if(stream){ stream.getTracks().forEach(function(t){t.stop();}); }
     navigator.mediaDevices.getUserMedia({
-      video:{ facingMode: facing, width:{ideal:1920}, height:{ideal:1080} },
+      video:{ facingMode: facing, width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:30,max:30} },
       audio:true
     }).then(function(s){
       stream=s; cam.srcObject=s; noCam.style.display='none';
@@ -443,12 +444,58 @@
       else countEl.textContent=n;
     },1000);
   }
+  function requestWakeLock(){
+    try{
+      if(navigator.wakeLock && navigator.wakeLock.request){
+        navigator.wakeLock.request('screen').then(function(w){ wakeLock=w; }).catch(function(){});
+      }
+    }catch(e){}
+  }
+  function releaseWakeLock(){ try{ if(wakeLock){ wakeLock.release(); wakeLock=null; } }catch(e){} }
+  document.addEventListener('visibilitychange',function(){
+    if(document.visibilityState==='visible' && isRecording()) requestWakeLock();
+  });
+
   function beginRecord(){
     chunks=[];
+    // Route the camera through a canvas and record the canvas stream. iOS Safari
+    // will stop encoding video frames from a raw camera track after a few seconds
+    // (audio keeps going); a canvas.captureStream feeds the encoder steadily.
+    var vw = cam.videoWidth || 1280;
+    var vh = cam.videoHeight || 720;
+    if(!recCanvas){ recCanvas=document.createElement('canvas'); recCtx=recCanvas.getContext('2d'); }
+    recCanvas.width=vw; recCanvas.height=vh;
+
+    function draw(){
+      drawRAF=requestAnimationFrame(draw);
+      if(cam.readyState>=2){
+        try{ recCtx.drawImage(cam,0,0,vw,vh); }catch(e){}
+      }
+    }
+    draw();
+
+    var fps = 30;
+    try{ recStream = recCanvas.captureStream(fps); }
+    catch(e){ recStream = null; }
+
+    if(!recStream){
+      toast('Recording not supported here');
+      if(drawRAF) cancelAnimationFrame(drawRAF);
+      return;
+    }
+    // add the microphone track from the live camera stream
+    var aud = stream.getAudioTracks();
+    if(aud[0]) recStream.addTrack(aud[0]);
+
     var mime=pickMime();
+    var opts = { videoBitsPerSecond: 4000000, audioBitsPerSecond: 128000 };
+    if(mime) opts.mimeType = mime;
     try{
-      recorder = mime ? new MediaRecorder(stream,{mimeType:mime}) : new MediaRecorder(stream);
-    }catch(e){ toast('Could not start recorder'); return; }
+      recorder = new MediaRecorder(recStream, opts);
+    }catch(e){
+      try{ recorder = mime ? new MediaRecorder(recStream,{mimeType:mime}) : new MediaRecorder(recStream); }
+      catch(e2){ toast('Could not start recorder'); if(drawRAF) cancelAnimationFrame(drawRAF); return; }
+    }
 
     recorder.ondataavailable=function(e){ if(e.data && e.data.size>0) chunks.push(e.data); };
     recorder.onstop=function(){
@@ -458,11 +505,22 @@
       lastBlobUrl=URL.createObjectURL(blob);
       var ext = type.indexOf('mp4')>-1 ? 'mp4' : 'webm';
       reviewVideo.src=lastBlobUrl;
+      reviewVideo.addEventListener('loadedmetadata',function fixDur(){
+        reviewVideo.removeEventListener('loadedmetadata',fixDur);
+        if(reviewVideo.duration===Infinity || isNaN(reviewVideo.duration) || reviewVideo.duration===0){
+          var onSeek=function(){
+            reviewVideo.removeEventListener('timeupdate',onSeek);
+            reviewVideo.currentTime=0;
+          };
+          reviewVideo.addEventListener('timeupdate',onSeek);
+          try{ reviewVideo.currentTime=1e6; }catch(e){}
+        }
+      });
       saveVideo.href=lastBlobUrl;
       saveVideo.setAttribute('download','pitch-video.'+ext);
       reviewHint.textContent = ext==='webm'
-        ? 'Tip: on iPad, tap and hold the video, then Share to save it to Photos or Files. (This browser saved a .webm file.)'
-        : 'Tip: tap Save video, or long-press the preview and choose Share to add it to Photos.';
+        ? 'Tip: tap and hold the video, then Share to save it to Photos or Files. (Saved as .webm here.)'
+        : 'Tip: tap Save video (choose More… then Save Video), or long-press the preview and Share to Photos.';
       review.classList.add('open');
     };
     recorder.start();
@@ -471,11 +529,14 @@
     recPill.style.display='flex';
     recStart=Date.now(); tickTime();
     recTimer=setInterval(tickTime,500);
-    // auto-start scrolling so hands are free
+    requestWakeLock();
     if(!playing) setPlaying(true);
   }
   function stopRecord(){
     if(recorder && recorder.state!=='inactive'){ recorder.stop(); }
+    if(drawRAF){ cancelAnimationFrame(drawRAF); drawRAF=null; }
+    if(recStream){ recStream.getVideoTracks().forEach(function(t){ t.stop(); }); recStream=null; }
+    releaseWakeLock();
     document.body.classList.remove('recording');
     recBtn.setAttribute('aria-label','Start recording');
     recPill.style.display='none';

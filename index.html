@@ -361,7 +361,7 @@
   var stream=null, facing='user', mirror=true;
   var playing=false, pos=0, speed=55, raf=null, lastTs=null;
   var recorder=null, chunks=[], recStart=0, recTimer=null, lastBlobUrl=null;
-  var recCanvas=null, recCtx=null, recStream=null, drawRAF=null, wakeLock=null;
+  var recStream=null, wakeLock=null;
 
   var DEFAULT_SCRIPT =
     "Hi — thanks for taking the time.\n\n"+
@@ -458,48 +458,29 @@
 
   function beginRecord(){
     chunks=[];
-    // Route the camera through a canvas and record the canvas stream. iOS Safari
-    // will stop encoding video frames from a raw camera track after a few seconds
-    // (audio keeps going); a canvas.captureStream feeds the encoder steadily.
-    var vw = cam.videoWidth || 1280;
-    var vh = cam.videoHeight || 720;
-    if(!recCanvas){ recCanvas=document.createElement('canvas'); recCtx=recCanvas.getContext('2d'); }
-    recCanvas.width=vw; recCanvas.height=vh;
+    // Give the recorder its OWN cloned tracks, separate from the tracks feeding
+    // the on-screen preview. Sharing one camera track between the <video> preview
+    // and the recorder is a known cause of iOS video freezing mid-recording.
+    var vt = stream.getVideoTracks()[0];
+    var at = stream.getAudioTracks()[0];
+    var tracks=[];
+    try{ tracks.push(vt.clone()); }catch(e){ tracks.push(vt); }
+    if(at){ try{ tracks.push(at.clone()); }catch(e){ tracks.push(at); } }
+    recStream = new MediaStream(tracks);
 
-    function draw(){
-      drawRAF=requestAnimationFrame(draw);
-      if(cam.readyState>=2){
-        try{ recCtx.drawImage(cam,0,0,vw,vh); }catch(e){}
-      }
-    }
-    draw();
-
-    var fps = 30;
-    try{ recStream = recCanvas.captureStream(fps); }
-    catch(e){ recStream = null; }
-
-    if(!recStream){
-      toast('Recording not supported here');
-      if(drawRAF) cancelAnimationFrame(drawRAF);
-      return;
-    }
-    // add the microphone track from the live camera stream
-    var aud = stream.getAudioTracks();
-    if(aud[0]) recStream.addTrack(aud[0]);
-
+    // Keep recorder options minimal — over-constraining (bitrate, timeslice,
+    // forced mime) is itself a freeze trigger on iOS. Let Safari pick defaults.
     var mime=pickMime();
-    var opts = { videoBitsPerSecond: 4000000, audioBitsPerSecond: 128000 };
-    if(mime) opts.mimeType = mime;
     try{
-      recorder = new MediaRecorder(recStream, opts);
+      recorder = mime ? new MediaRecorder(recStream,{mimeType:mime}) : new MediaRecorder(recStream);
     }catch(e){
-      try{ recorder = mime ? new MediaRecorder(recStream,{mimeType:mime}) : new MediaRecorder(recStream); }
-      catch(e2){ toast('Could not start recorder'); if(drawRAF) cancelAnimationFrame(drawRAF); return; }
+      try{ recorder = new MediaRecorder(recStream); }
+      catch(e2){ toast('Could not start recorder'); return; }
     }
 
     recorder.ondataavailable=function(e){ if(e.data && e.data.size>0) chunks.push(e.data); };
     recorder.onstop=function(){
-      var type=(recorder.mimeType||mime||'video/webm').split(';')[0];
+      var type=(recorder.mimeType||mime||'video/mp4').split(';')[0];
       var blob=new Blob(chunks,{type:type});
       if(lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
       lastBlobUrl=URL.createObjectURL(blob);
@@ -534,8 +515,7 @@
   }
   function stopRecord(){
     if(recorder && recorder.state!=='inactive'){ recorder.stop(); }
-    if(drawRAF){ cancelAnimationFrame(drawRAF); drawRAF=null; }
-    if(recStream){ recStream.getVideoTracks().forEach(function(t){ t.stop(); }); recStream=null; }
+    if(recStream){ recStream.getTracks().forEach(function(t){ t.stop(); }); recStream=null; }
     releaseWakeLock();
     document.body.classList.remove('recording');
     recBtn.setAttribute('aria-label','Start recording');
